@@ -27,3 +27,8 @@ class UserReply(BaseFrontendMsg):
     uid: int
     incremental_output: str
     finished: bool
+
+
+@dataclass
+class CacheStatsReply(BaseFrontendMsg):
+    stats: dict

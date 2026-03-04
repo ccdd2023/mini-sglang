@@ -9,6 +9,7 @@ from minisgl.message import (
     AbortBackendMsg,
     BaseBackendMsg,
     BatchBackendMsg,
+    CacheStatsTokenizerMsg,
     DetokenizeMsg,
     ExitMsg,
     UserMsg,
@@ -19,6 +20,7 @@ from .cache import CacheManager
 from .config import SchedulerConfig
 from .decode import DecodeManager
 from .io import SchedulerIOMixin
+from .prefetch import PrefetchManager
 from .prefill import ChunkedReq, PrefillManager
 from .table import TableManager
 
@@ -64,8 +66,31 @@ class Scheduler(SchedulerIOMixin):
             self.cache_manager, self.table_manager, self.decode_manager
         )
 
+        # KVFlow: enable CPU backup and optionally prefetch
+        self.prefetch_manager: PrefetchManager | None = None
+        if config.cpu_backup_tokens > 0:
+            self.cache_manager.enable_cpu_backup(
+                max_cpu_tokens=config.cpu_backup_tokens,
+                kv_cache_pool=self.engine.kv_cache,
+            )
+            if config.enable_prefetch:
+                self.prefetch_manager = PrefetchManager(
+                    cpu_store=self.cache_manager.cpu_store,
+                    device=self.device,
+                    free_gpu_pages_fn=self.cache_manager._free,
+                )
+                logger.info_rank0(
+                    f"KVFlow CPU backup + prefetch enabled with {config.cpu_backup_tokens} tokens"
+                )
+            else:
+                logger.info_rank0(
+                    f"CPU backup enabled (HiCache mode) with {config.cpu_backup_tokens} tokens, prefetch disabled"
+                )
+
         # some alias for easy access
         self.finished_reqs: Set[Req] = set()
+        self._batch_counter: int = 0
+        self._stats_interval: int = 50
         self.tokenizer = load_tokenizer(config.model_path)
         self.eos_token_id = self.tokenizer.eos_token_id
         self.token_pool = self.table_manager.token_pool
@@ -98,9 +123,16 @@ class Scheduler(SchedulerIOMixin):
         forward_input = self._schedule_next_batch()
         ongoing_data = None
         if forward_input is not None:
+            logger.debug_rank0(
+                "Scheduled batch: phase=%s reqs=%d",
+                forward_input.batch.phase,
+                len(forward_input.batch.reqs),
+            )
             with self.engine_stream_ctx:  # run the batch in the engine's stream
                 self.engine.stream.wait_stream(self.stream)
+                logger.debug_rank0("Starting forward pass...")
                 ongoing_data = (forward_input, self._forward(forward_input))
+                logger.debug_rank0("Forward pass complete")
 
         self._process_last_data(last_data)
         return ongoing_data
@@ -138,6 +170,7 @@ class Scheduler(SchedulerIOMixin):
     def _process_last_data(self, last_data: ForwardData | None) -> None:
         if last_data is None:
             return
+        logger.debug_rank0("Processing last data...")
 
         batch, (_, next_tokens_cpu, copy_done) = last_data[0].batch, last_data[1]
         copy_done.synchronize()
@@ -163,7 +196,15 @@ class Scheduler(SchedulerIOMixin):
                 elif batch.is_prefill:  # for prefill, non-chunk req, cache the prefix
                     self.cache_manager.cache_req(req, finished=False)
 
+        # KVFlow: trigger prefetch for next agents in finished workflows
+        if self.prefetch_manager is not None:
+            for req in new_finished_reqs:
+                self._maybe_trigger_prefetch(req)
+
         self.finished_reqs = new_finished_reqs
+        self._batch_counter += 1
+        if self._batch_counter % self._stats_interval == 0:
+            reply.append(CacheStatsTokenizerMsg(stats=self.cache_manager.get_stats()))
         self.send_result(reply)
 
     def _process_one_msg(self, msg: BaseBackendMsg) -> None:
@@ -197,6 +238,53 @@ class Scheduler(SchedulerIOMixin):
             logger.error(f"Unknown message type: {type(msg)}")
             raise NotImplementedError
 
+    def _maybe_trigger_prefetch(self, finished_req: Req) -> None:
+        """After a workflow request finishes, trigger prefetch for related CPU-backed entries."""
+        if self.prefetch_manager is None or self.cache_manager.cpu_store is None:
+            return
+        from minisgl.kvcache.radix_cache import RadixPrefixCache
+
+        prefix_cache = self.cache_manager.prefix_cache
+        if not isinstance(prefix_cache, RadixPrefixCache):
+            return
+
+        # Look through CPU-evicted nodes for ones with matching workflow
+        client_id = finished_req.client_id or ""
+        agent_id = finished_req.agent_id or ""
+        if not agent_id:
+            return
+
+        agent_key = f"{client_id}:{agent_id}"
+        # Find CPU-backed nodes that are associated with agents near this one
+        for node_uuid, node in list(prefix_cache._cpu_evicted_nodes.items()):
+            if node.cpu_indices is None:
+                continue
+            # Check if any of the node's associated agents would benefit
+            for nk, steps in node.associated_agents.items():
+                if steps <= 2:  # prefetch agents within 2 steps
+                    if not self.prefetch_manager.has_pending(nk):
+                        # Allocate GPU pages for the restore
+                        n_tokens = len(node.cpu_indices)
+                        try:
+                            gpu_pages = self.cache_manager._allocate(
+                                (n_tokens + self.cache_manager.page_size - 1)
+                                // self.cache_manager.page_size
+                            )
+                            gpu_indices = self.cache_manager._page_to_token(gpu_pages)[
+                                :n_tokens
+                            ]
+                            node.status = "LOADING"
+                            self.prefetch_manager.trigger(
+                                agent_key=nk,
+                                cpu_indices=node.cpu_indices,
+                                gpu_indices=gpu_indices,
+                                kv_cache_pool=self.engine.kv_cache,
+                                node=node,
+                                restore_fn=prefix_cache._restore_cpu_node,
+                            )
+                        except (RuntimeError, AssertionError):
+                            pass  # Not enough GPU space for prefetch
+
     def _free_req_resources(self, req: Req) -> None:
         self.table_manager.free(req.table_idx)
         self.cache_manager.cache_req(req, finished=True)
@@ -222,6 +310,12 @@ class Scheduler(SchedulerIOMixin):
             self.prefill_manager.schedule_next_batch(self.prefill_budget)
             or self.decode_manager.schedule_next_batch()
         )
+        if batch is None:
+            logger.debug_rank0(
+                "No batch scheduled (pending=%d, decode=%d)",
+                len(self.prefill_manager.pending_list),
+                self.decode_manager.inflight_tokens,
+            )
         return self._prepare_batch(batch) if batch else None
 
     def _forward(self, forward_input: ForwardInput) -> ForwardOutput:
@@ -229,7 +323,9 @@ class Scheduler(SchedulerIOMixin):
         batch.input_ids = self.token_pool[input_mapping]
         if ENV.OVERLAP_EXTRA_SYNC:  # NOTE: https://github.com/sgl-project/mini-sglang/issues/58
             self.stream.synchronize()
+        logger.debug_rank0("_forward: calling engine.forward_batch (phase=%s)", batch.phase)
         forward_output = self.engine.forward_batch(batch, sample_args)
+        logger.debug_rank0("_forward: forward_batch returned")
         self.token_pool[output_mapping] = forward_output.next_tokens_gpu
         self.decode_manager.filter_reqs(forward_input.batch.reqs)
         return forward_output

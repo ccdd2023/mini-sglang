@@ -143,9 +143,8 @@ class Engine:
                 for k, v in self.model.state_dict().items()
             }
         else:
-            return {
-                k: v.to(self.dtype) for k, v in load_weight(config.model_path, self.device).items()
-            }
+            # Pass dtype directly to avoid a second full dict copy (bf16→fp16)
+            return load_weight(config.model_path, self.device, dtype=self.dtype)
 
     def _determine_num_pages(self, old_free_memory: int, config: EngineConfig) -> int:
         new_free_memory = self._sync_get_memory()[1]
@@ -192,16 +191,19 @@ class Engine:
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
+        logger.debug("forward_batch: starting model forward (phase=%s, size=%d)", batch.phase, batch.size)
         with self.ctx.forward_batch(batch):
             if self.graph_runner.can_use_cuda_graph(batch):
                 logits = self.graph_runner.replay(batch)
             else:
                 logits = self.model.forward()
+        logger.debug("forward_batch: model forward done, logits shape=%s", logits.shape)
 
         for req in batch.reqs:
             req.complete_one()
 
         next_tokens_gpu = self.sampler.sample(logits[: batch.size], args).to(torch.int32)
+        logger.debug("forward_batch: sampling done, next_tokens=%s", next_tokens_gpu)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event()
         copy_done_event.record(self.stream)

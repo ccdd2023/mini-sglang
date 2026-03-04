@@ -6,9 +6,12 @@ from typing import TYPE_CHECKING, List, Tuple
 import torch
 from minisgl.core import Req
 from minisgl.kvcache import BaseCacheHandle, MatchResult, create_prefix_cache
+from minisgl.kvcache.cpu_cache import CPUKVStore
 from minisgl.utils import div_ceil
 
 if TYPE_CHECKING:
+    from minisgl.kvcache import BaseKVCachePool
+
     from .utils import PendingReq
 
 
@@ -24,10 +27,139 @@ class CacheManager:
         self.page_table = page_table
         self.page_size = page_size
 
+        # KVFlow: cache statistics
+        self.cache_hits: int = 0
+        self.cache_misses: int = 0
+        self.total_matched_tokens: int = 0
+        self.total_prompt_tokens: int = 0
+        self.cpu_hits: int = 0
+
+        # KVFlow: CPU backup store (initialized via enable_cpu_backup)
+        self.cpu_store: CPUKVStore | None = None
+
+    def enable_cpu_backup(
+        self,
+        max_cpu_tokens: int,
+        kv_cache_pool: BaseKVCachePool,
+    ) -> None:
+        """Enable CPU KV backup for workflow-valuable evicted entries."""
+        from minisgl.kvcache.radix_cache import RadixPrefixCache
+
+        pool = kv_cache_pool
+        # Infer shape from the kv_cache_pool's buffer
+        # MHAKVCache buffer shape: (2, num_layers, num_pages, page_size, num_kv_heads, head_dim)
+        k_buf = pool.k_cache(0)  # (num_pages, page_size, num_kv_heads, head_dim)
+        num_kv_heads = k_buf.shape[-2]
+        head_dim = k_buf.shape[-1]
+        self.cpu_store = CPUKVStore(
+            max_tokens=max_cpu_tokens,
+            num_layers=pool.num_layers,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            dtype=pool.dtype,
+        )
+        # Wire up the CPU store to the prefix cache
+        if isinstance(self.prefix_cache, RadixPrefixCache):
+            self.prefix_cache.cpu_store = self.cpu_store
+            self.prefix_cache.kv_cache_pool = kv_cache_pool
+
     def match_req(self, req: PendingReq) -> MatchResult:
         input_len = req.input_len
         assert input_len > 0, "Input length must be greater than 0."
-        return self.prefix_cache.match_prefix(req.input_ids[: input_len - 1])
+        workflow_metadata = None
+        if req.client_id is not None or req.agent_id is not None:
+            workflow_metadata = {
+                "client_id": req.client_id,
+                "agent_id": req.agent_id,
+                "steps_to_execution": req.steps_to_execution,
+            }
+        result = self.prefix_cache.match_prefix(
+            req.input_ids[: input_len - 1], workflow_metadata=workflow_metadata
+        )
+
+        # KVFlow Phase C3: CPU hit → synchronous restore to GPU
+        if result.cpu_handle is not None:
+            restored_handle = self._restore_cpu_match(
+                result.cpu_handle, gpu_prefix_len=result.cuda_handle.cached_len
+            )
+            if restored_handle is not None:
+                self.cpu_hits += 1
+                result = MatchResult(
+                    cuda_handle=restored_handle,
+                    cpu_handle=None,
+                )
+
+        matched_len = result.cuda_handle.cached_len
+        prompt_tokens = input_len - 1  # match_prefix uses input_ids[:input_len-1]
+        self.total_prompt_tokens += prompt_tokens
+        self.total_matched_tokens += matched_len
+        if matched_len > 0:
+            self.cache_hits += 1
+        else:
+            self.cache_misses += 1
+        return result
+
+    def _restore_cpu_match(
+        self, cpu_handle: BaseCacheHandle, gpu_prefix_len: int
+    ) -> BaseCacheHandle | None:
+        """Synchronously restore a CPU-backed node (full or partial) to GPU.
+
+        Args:
+            cpu_handle: Handle pointing to the CPU node with cached_len = gpu_prefix_len + cpu_match_len.
+            gpu_prefix_len: Tokens already matched on GPU (from cuda_handle.cached_len).
+        Returns a new GPU handle on success, None on failure.
+        """
+        from minisgl.kvcache.radix_cache import RadixCacheHandle, RadixPrefixCache
+
+        if not isinstance(cpu_handle, RadixCacheHandle):
+            return None
+        node = cpu_handle.node
+        if node.cpu_indices is None or node.status not in ("CPU", "LOADING"):
+            return None
+
+        prefix_cache = self.prefix_cache
+        if not isinstance(prefix_cache, RadixPrefixCache):
+            return None
+        if self.cpu_store is None or prefix_cache.kv_cache_pool is None:
+            return None
+
+        # Determine how many tokens to restore (may be partial)
+        restore_tokens = cpu_handle.cached_len - gpu_prefix_len
+        is_partial = restore_tokens < node.length
+        n_pages = div_ceil(restore_tokens, self.page_size)
+
+        # Allocate GPU pages (may trigger further eviction — safe because
+        # CPU nodes are excluded from eviction candidates)
+        try:
+            gpu_pages = self._allocate(n_pages)
+        except (RuntimeError, AssertionError):
+            return None
+
+        gpu_indices = self._page_to_token(gpu_pages)[:restore_tokens]
+
+        # CPU→GPU transfer (synchronous) — only the matched portion
+        restore_cpu_indices = node.cpu_indices[:restore_tokens]
+        self.cpu_store.load(
+            cpu_indices=restore_cpu_indices,
+            gpu_indices=gpu_indices,
+            kv_cache_pool=prefix_cache.kv_cache_pool,
+        )
+
+        if is_partial:
+            # Partial restore: split the CPU node
+            self.cpu_store.free(restore_cpu_indices)
+            remaining_cpu_indices = node.cpu_indices[restore_tokens:]
+            new_gpu_node = prefix_cache._partial_restore_cpu_node(
+                node, gpu_indices, restore_tokens, remaining_cpu_indices
+            )
+            result_handle = RadixCacheHandle(cpu_handle.cached_len, new_gpu_node)
+        else:
+            # Full restore: free all CPU data
+            self.cpu_store.free(node.cpu_indices)
+            prefix_cache._restore_cpu_node(node, gpu_indices)
+            result_handle = RadixCacheHandle(cpu_handle.cached_len, node)
+
+        return result_handle
 
     @property
     def available_size(self) -> int:
@@ -67,7 +199,16 @@ class CacheManager:
         insert_ids = req.input_ids[: req.cached_len]
         page_indices = self.page_table[req.table_idx, : req.cached_len]
         old_handle = req.cache_handle
-        cached_len, new_handle = self.prefix_cache.insert_prefix(insert_ids, page_indices)
+        workflow_metadata = None
+        if req.client_id is not None or req.agent_id is not None:
+            workflow_metadata = {
+                "client_id": req.client_id,
+                "agent_id": req.agent_id,
+                "steps_to_execution": req.steps_to_execution,
+            }
+        cached_len, new_handle = self.prefix_cache.insert_prefix(
+            insert_ids, page_indices, workflow_metadata=workflow_metadata
+        )
         # unlock until all operations on handle is done
         self.unlock(old_handle)
         # this part is already in the prefix cache, free it
@@ -77,6 +218,31 @@ class CacheManager:
         else:  # keep the tail part, update the handle
             req.cache_handle = new_handle
             self.lock(new_handle)
+
+    def get_stats(self) -> dict:
+        # Token-level hit rate (SGLang style): matched_tokens / prompt_tokens
+        hit_rate = (
+            self.total_matched_tokens / self.total_prompt_tokens
+            if self.total_prompt_tokens > 0
+            else 0.0
+        )
+        stats = {
+            "cache_hit_rate": hit_rate,
+            "total_matched_tokens": self.total_matched_tokens,
+            "total_prompt_tokens": self.total_prompt_tokens,
+            "cache_hits": self.cache_hits,
+            "cache_misses": self.cache_misses,
+            "cpu_hits": self.cpu_hits,
+            "evictable_size": self.prefix_cache.size_info.evictable_size,
+            "protected_size": self.prefix_cache.size_info.protected_size,
+            "cpu_size": self.prefix_cache.size_info.cpu_size,
+            "free_slots": len(self.free_slots),
+            "num_pages": self.num_pages,
+        }
+        if self.cpu_store is not None:
+            stats["cpu_available_slots"] = self.cpu_store.available_slots
+            stats["cpu_max_tokens"] = self.cpu_store.max_tokens
+        return stats
 
     def check_integrity(self) -> None:
         self.prefix_cache.check_integrity()

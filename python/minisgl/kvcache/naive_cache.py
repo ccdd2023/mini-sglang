@@ -1,3 +1,5 @@
+from typing import Any, Dict
+
 import torch
 
 from .base import BaseCacheHandle, BasePrefixCache, InsertResult, MatchResult, SizeInfo
@@ -23,10 +25,17 @@ class NaivePrefixCache(BasePrefixCache):
     def lock_handle(self, handle: BaseCacheHandle, unlock: bool = False) -> None:
         pass
 
-    def match_prefix(self, input_ids: torch.Tensor) -> MatchResult:
+    def match_prefix(
+        self, input_ids: torch.Tensor, workflow_metadata: Dict[str, Any] | None = None
+    ) -> MatchResult:
         return MatchResult(NaiveCacheHandle())
 
-    def insert_prefix(self, input_ids: torch.Tensor, indices: torch.Tensor) -> InsertResult:
+    def insert_prefix(
+        self,
+        input_ids: torch.Tensor,
+        indices: torch.Tensor,
+        workflow_metadata: Dict[str, Any] | None = None,
+    ) -> InsertResult:
         return InsertResult(0, NaiveCacheHandle())
 
     def evict(self, size: int) -> torch.Tensor:

@@ -18,6 +18,7 @@ from minisgl.message import (
     BaseFrontendMsg,
     BaseTokenizerMsg,
     BatchFrontendMsg,
+    CacheStatsReply,
     TokenizeMsg,
     UserReply,
 )
@@ -40,14 +41,9 @@ def get_global_state() -> FrontendManager:
     return _GLOBAL_STATE
 
 
-def _unwrap_msg(msg: BaseFrontendMsg) -> List[UserReply]:
+def _unwrap_msg(msg: BaseFrontendMsg) -> List[BaseFrontendMsg]:
     if isinstance(msg, BatchFrontendMsg):
-        result = []
-        for reply in msg.data:
-            assert isinstance(reply, UserReply)
-            result.append(reply)
-        return result
-    assert isinstance(msg, UserReply)
+        return list(msg.data)
     return [msg]
 
 
@@ -55,6 +51,10 @@ class GenerateRequest(BaseModel):
     prompt: str
     max_tokens: int
     ignore_eos: bool = False
+    # KVFlow: workflow metadata
+    client_id: str | None = None
+    agent_id: str | None = None
+    steps_to_execution: int | None = None
 
 
 class Message(BaseModel):
@@ -83,6 +83,11 @@ class OpenAICompletionRequest(BaseModel):
 
     ignore_eos: bool = False
 
+    # KVFlow: workflow metadata
+    client_id: str | None = None
+    agent_id: str | None = None
+    steps_to_execution: int | None = None
+
 
 class ModelCard(BaseModel):
     id: str
@@ -106,6 +111,7 @@ class FrontendManager:
     initialized: bool = False
     ack_map: Dict[int, List[UserReply]] = field(default_factory=dict)
     event_map: Dict[int, asyncio.Event] = field(default_factory=dict)
+    cache_stats: Dict[str, object] = field(default_factory=dict)
 
     def new_user(self) -> int:
         uid = self.uid_counter
@@ -118,6 +124,10 @@ class FrontendManager:
         while True:
             msg = await self.recv_tokenizer.get()
             for msg in _unwrap_msg(msg):
+                if isinstance(msg, CacheStatsReply):
+                    self.cache_stats = msg.stats
+                    continue
+                assert isinstance(msg, UserReply)
                 if msg.uid not in self.ack_map:
                     continue
                 self.ack_map[msg.uid].append(msg)
@@ -239,6 +249,9 @@ async def generate(req: GenerateRequest, request: Request):
                 ignore_eos=req.ignore_eos,
                 max_tokens=req.max_tokens,
             ),
+            client_id=req.client_id,
+            agent_id=req.agent_id,
+            steps_to_execution=req.steps_to_execution,
         )
     )
 
@@ -275,6 +288,9 @@ async def v1_completions(req: OpenAICompletionRequest, request: Request):
                 top_k=req.top_k,
                 top_p=req.top_p,
             ),
+            client_id=req.client_id,
+            agent_id=req.agent_id,
+            steps_to_execution=req.steps_to_execution,
         )
     )
 
@@ -282,6 +298,12 @@ async def v1_completions(req: OpenAICompletionRequest, request: Request):
         state.stream_with_cancellation(state.stream_chat_completions(uid), request, uid),
         media_type="text/event-stream",
     )
+
+
+@app.get("/stats")
+async def get_stats():
+    state = get_global_state()
+    return state.cache_stats.copy() if state.cache_stats else {}
 
 
 @app.get("/v1/models")
@@ -317,7 +339,7 @@ async def shell_completion(req: OpenAICompletionRequest):
     return StreamingResponse(
         state.stream_generate(uid),
         media_type="text/event-stream",
-        background=BackgroundTask(lambda: _abort),
+        background=BackgroundTask(_abort),
     )
 
 

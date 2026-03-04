@@ -218,6 +218,20 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
 
     parser.add_argument(
+        "--cpu-backup-tokens",
+        type=int,
+        default=ServerArgs.cpu_backup_tokens,
+        help="KVFlow: number of CPU-side tokens for KV backup (0 = disabled).",
+    )
+
+    parser.add_argument(
+        "--disable-prefetch",
+        action="store_false",
+        dest="enable_prefetch",
+        help="Disable async prefetch (use with --cpu-backup-tokens for HiCache mode).",
+    )
+
+    parser.add_argument(
         "--shell-mode",
         action="store_true",
         help="Run the server in shell mode.",

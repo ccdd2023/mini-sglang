@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, Dict, NamedTuple
 
 import torch
 
@@ -48,9 +48,11 @@ class BaseCacheHandle(ABC):
 class SizeInfo(NamedTuple):
     evictable_size: int
     protected_size: int
+    cpu_size: int = 0  # tokens in CPU-status nodes (not GPU-resident)
 
     @property
     def total_size(self) -> int:
+        # GPU only — keeps check_integrity invariant: total_size + free_slots == num_pages
         return self.evictable_size + self.protected_size
 
 
@@ -61,7 +63,7 @@ class InsertResult(NamedTuple):
 
 class MatchResult(NamedTuple):
     cuda_handle: BaseCacheHandle
-    # TODO: support HiCache
+    cpu_handle: BaseCacheHandle | None = None  # set when match stopped at a CPU node
 
 
 class BasePrefixCache(ABC):
@@ -80,7 +82,9 @@ class BasePrefixCache(ABC):
         """
 
     @abstractmethod
-    def match_prefix(self, input_ids: torch.Tensor) -> MatchResult:
+    def match_prefix(
+        self, input_ids: torch.Tensor, workflow_metadata: Dict[str, Any] | None = None
+    ) -> MatchResult:
         """
         Match prefix and return the indices of the matched prefix in the cache.
         This operation will not modify the cache.
@@ -88,18 +92,25 @@ class BasePrefixCache(ABC):
 
         Args:
             input_ids (torch.Tensor): The input ids to match. Shape: (seq_len,)
+            workflow_metadata: Optional KVFlow workflow metadata (client_id, agent_id, steps_to_execution).
         Returns:
             MatchResult: The match result containing the cache handles.
         """
 
     @abstractmethod
-    def insert_prefix(self, input_ids: torch.Tensor, indices: torch.Tensor) -> InsertResult:
+    def insert_prefix(
+        self,
+        input_ids: torch.Tensor,
+        indices: torch.Tensor,
+        workflow_metadata: Dict[str, Any] | None = None,
+    ) -> InsertResult:
         """
         Insert a new prefix into the cache.
         This operation will modify the cache.
         Args:
             input_ids (torch.Tensor): The input ids to insert. Shape: (seq_len,)
             indices (torch.Tensor): The indices to store the new prefix. Shape: (seq_len,)
+            workflow_metadata: Optional KVFlow workflow metadata.
 
         Returns:
             InsertResult: The result of the insertion.

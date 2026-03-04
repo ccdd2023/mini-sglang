@@ -17,6 +17,10 @@ class PendingReq:
     input_ids: torch.Tensor
     sampling_params: SamplingParams
     chunked_req: ChunkedReq | None = None
+    # KVFlow: workflow metadata
+    client_id: str | None = None
+    agent_id: str | None = None
+    steps_to_execution: int | None = None
 
     @property
     def input_len(self) -> int:

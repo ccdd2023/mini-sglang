@@ -36,6 +36,15 @@ class TokenizeMsg(BaseTokenizerMsg):
     uid: int
     text: str | List[Dict[str, str]]
     sampling_params: SamplingParams
+    # KVFlow: workflow metadata
+    client_id: str | None = None
+    agent_id: str | None = None
+    steps_to_execution: int | None = None
+
+
+@dataclass
+class CacheStatsTokenizerMsg(BaseTokenizerMsg):
+    stats: Dict[str, object]
 
 
 @dataclass

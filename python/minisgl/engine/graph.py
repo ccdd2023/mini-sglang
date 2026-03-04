@@ -105,7 +105,12 @@ class GraphRunner:
     def _capture_graphs(self, max_seq_len: int, vocab_size: int, model: BaseLLMModel):
         self.graph_map: Dict[int, torch.cuda.CUDAGraph] = {}
         if self.max_graph_bs == 0:
-            return logger.info_rank0("CUDA graph is disabled.")
+            logger.info_rank0("CUDA graph is disabled.")
+            # Still run a warmup forward to JIT compile attention kernels
+            # (FlashInfer/Triton). Without this, the first real request would
+            # trigger compilation and take 60-90s, exceeding client timeouts.
+            self._warmup_forward(max_seq_len, model)
+            return
 
         self.attn_backend.init_capture_graph(max_seq_len=max_seq_len, bs_list=self.graph_bs_list)
 
@@ -145,6 +150,26 @@ class GraphRunner:
 
         free_memory = get_free_memory(self.device)
         logger.info_rank0(f"Free GPU memory after capturing CUDA graphs: {mem_GB(free_memory)}")
+
+    def _warmup_forward(self, max_seq_len: int, model: BaseLLMModel) -> None:
+        """Run a dummy forward pass to JIT compile kernels (TVM, FlashInfer, Triton).
+
+        Without this, the first real request triggers compilation and may take
+        60-90s, exceeding client timeouts.
+        """
+        logger.info_rank0("Warmup forward pass: JIT compiling kernels (may take 60-90s first time)...")
+        batch = Batch(reqs=[self.dummy_req], phase="prefill")
+        batch.padded_reqs = batch.reqs
+        # Set batch fields that model.forward() reads via get_global_ctx().batch
+        batch.input_ids = self.dummy_req.input_ids.to(self.device)
+        batch.positions = torch.zeros(1, dtype=torch.int32, device=self.device)
+        ctx = get_global_ctx()
+        batch.out_loc = ctx.page_table[self.dummy_req.table_idx, :1]
+        self.attn_backend.prepare_metadata(batch)
+        with ctx.forward_batch(batch):
+            model.forward()
+        torch.cuda.synchronize(self.device)
+        logger.info_rank0("Warmup forward pass complete.")
 
     def can_use_cuda_graph(self, batch: Batch) -> bool:
         return batch.is_decode and batch.size <= self.max_graph_bs

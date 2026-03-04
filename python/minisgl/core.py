@@ -34,6 +34,10 @@ class Req:
     uid: int
     sampling_params: SamplingParams
     cache_handle: BaseCacheHandle
+    # KVFlow: workflow metadata
+    client_id: str | None = None
+    agent_id: str | None = None
+    steps_to_execution: int | None = None
 
     def __post_init__(self) -> None:
         assert self.input_ids.is_cpu

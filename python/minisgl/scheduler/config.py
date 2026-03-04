@@ -16,6 +16,10 @@ class SchedulerConfig(EngineConfig):
     max_extend_tokens: int = 8192
     cache_type: str = "radix"
     offline_mode: bool = False
+    # KVFlow: CPU backup token budget (0 = disabled)
+    cpu_backup_tokens: int = 0
+    # KVFlow: enable async prefetch (requires cpu_backup_tokens > 0)
+    enable_prefetch: bool = True
 
     # networking config
     _unique_suffix: str = field(default_factory=_get_pid_suffix)

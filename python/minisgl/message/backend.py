@@ -34,6 +34,10 @@ class UserMsg(BaseBackendMsg):
     uid: int
     input_ids: torch.Tensor  # CPU 1D int32 tensor
     sampling_params: SamplingParams
+    # KVFlow: workflow metadata
+    client_id: str | None = None
+    agent_id: str | None = None
+    steps_to_execution: int | None = None
 
 
 @dataclass
